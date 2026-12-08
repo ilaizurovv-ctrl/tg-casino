@@ -1,2 +1,3 @@
 [object Object]
 .board{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:18px 0}.mine-cell{aspect-ratio:1;border:1px solid #55466f;border-radius:12px;background:linear-gradient(145deg,#383047,#252130);color:white;font-size:23px;font-weight:800}.mine-cell:disabled{opacity:1}.mine-cell.safe{background:#213b36;border-color:#397e68}.cashout{margin-top:4px}.board[hidden]{display:none}
+.upgrade-history{margin-top:18px;border-top:1px solid var(--line);padding-top:14px;font-size:12px}.history-row{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--line);color:#c7c0d2}.history-row .won{color:#70d9a5}.history-row .lost{color:#ff8792}#upgradeChance{display:block;margin-top:8px}
