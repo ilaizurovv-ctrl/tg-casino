@@ -48,6 +48,70 @@ async function initDb() {
   `);
 }
 
+// Telegram bot: long polling + Mini App launch button.
+async function telegramCall(method, body = {}) {
+  const token = process.env.BOT_TOKEN;
+  if (!token) throw new Error("BOT_TOKEN is not configured");
+  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const result = await response.json();
+  if (!result.ok) throw new Error(`Telegram ${method} failed: ${result.description || response.status}`);
+  return result.result;
+}
+
+async function startTelegramBot() {
+  if (!process.env.BOT_TOKEN) {
+    console.error("Telegram bot disabled: BOT_TOKEN is missing");
+    return;
+  }
+  const webUrl = process.env.WEB_APP_URL || "https://korgram-casino-8nln.onrender.com";
+  try {
+    await telegramCall("deleteWebhook", { drop_pending_updates: false });
+    await telegramCall("setChatMenuButton", {
+      menu_button: { type: "web_app", text: "Открыть казино", web_app: { url: webUrl } }
+    });
+    console.log("Telegram bot connected; Mini App menu button configured");
+  } catch (error) {
+    console.error("Telegram bot setup failed:", error.message);
+    return;
+  }
+
+  let offset = 0;
+  while (true) {
+    try {
+      const updates = await telegramCall("getUpdates", {
+        offset, timeout: 25, allowed_updates: ["message"]
+      });
+      for (const update of updates) {
+        offset = update.update_id + 1;
+        const message = update.message;
+        if (!message?.chat?.id || !message.text) continue;
+        const text = message.text.trim();
+        if (text === "/start" || text === "/help") {
+          await telegramCall("sendMessage", {
+            chat_id: message.chat.id,
+            text: "Добро пожаловать в KorGram Casino! Здесь доступны игры за виртуальные монеты. Нажми кнопку ниже, чтобы открыть приложение.",
+            reply_markup: {
+              inline_keyboard: [[{ text: "🎮 Открыть KorGram Casino", web_app: { url: webUrl } }]]
+            }
+          });
+        } else {
+          await telegramCall("sendMessage", {
+            chat_id: message.chat.id,
+            text: "Чтобы открыть казино, нажми /start."
+          });
+        }
+      }
+    } catch (error) {
+      console.error("Telegram polling error:", error.message);
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
+}
+
 function verifyInitData(initData, botToken) {
   if (!initData || !botToken) return null;
   const params = new URLSearchParams(initData);
@@ -248,5 +312,5 @@ app.use((err,_req,res,_next) => {
 });
 
 const port = Number(process.env.PORT || 3000);
-initDb().then(() => app.listen(port,"0.0.0.0",()=>console.log(`KorGram Casino listening on ${port}`)))
+initDb().then(() => app.listen(port,"0.0.0.0",()=>{ console.log(`KorGram Casino listening on ${port}`); startTelegramBot(); }))
   .catch(error=>{console.error("Database initialization failed",error);process.exit(1);});
