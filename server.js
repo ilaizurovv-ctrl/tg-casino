@@ -6,7 +6,7 @@ const path = require("node:path");
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "32kb" }));
-app.use(express.static(path.join(__dirname, "public")));
+// Telegram-only mode: no public website or Mini App is served.
 
 const pool = process.env.DATABASE_URL
   ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_URL.includes("localhost") ? false : { rejectUnauthorized: false } })
@@ -48,67 +48,153 @@ async function initDb() {
   `);
 }
 
-// Telegram bot: long polling + Mini App launch button.
+// Telegram Bot API long polling. All player interaction happens in chat.
 async function telegramCall(method, body = {}) {
   const token = process.env.BOT_TOKEN;
   if (!token) throw new Error("BOT_TOKEN is not configured");
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body)
+  const response = await fetch(\`https://api.telegram.org/bot\${token}/\${method}\`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
   });
   const result = await response.json();
-  if (!result.ok) throw new Error(`Telegram ${method} failed: ${result.description || response.status}`);
+  if (!result.ok) throw new Error(\`Telegram \${method}: \${result.description || response.status}\`);
   return result.result;
 }
-
-async function startTelegramBot() {
-  if (!process.env.BOT_TOKEN) {
-    console.error("Telegram bot disabled: BOT_TOKEN is missing");
-    return;
-  }
-  const webUrl = process.env.WEB_APP_URL || "https://korgram-casino-8nln.onrender.com";
-  try {
-    await telegramCall("deleteWebhook", { drop_pending_updates: false });
-    await telegramCall("setChatMenuButton", {
-      menu_button: { type: "web_app", text: "Открыть казино", web_app: { url: webUrl } }
-    });
-    console.log("Telegram bot connected; Mini App menu button configured");
-  } catch (error) {
-    console.error("Telegram bot setup failed:", error.message);
-    return;
-  }
-
-  let offset = 0;
-  while (true) {
-    try {
-      const updates = await telegramCall("getUpdates", {
-        offset, timeout: 25, allowed_updates: ["message"]
-      });
-      for (const update of updates) {
-        offset = update.update_id + 1;
-        const message = update.message;
-        if (!message?.chat?.id || !message.text) continue;
-        const text = message.text.trim();
-        if (text === "/start" || text === "/help") {
-          await telegramCall("sendMessage", {
-            chat_id: message.chat.id,
-            text: "Добро пожаловать в KorGram Casino! Здесь доступны игры за виртуальные монеты. Нажми кнопку ниже, чтобы открыть приложение.",
-            reply_markup: {
-              inline_keyboard: [[{ text: "🎮 Открыть KorGram Casino", web_app: { url: webUrl } }]]
-            }
-          });
-        } else {
-          await telegramCall("sendMessage", {
-            chat_id: message.chat.id,
-            text: "Чтобы открыть казино, нажми /start."
-          });
-        }
-      }
-    } catch (error) {
-      console.error("Telegram polling error:", error.message);
-      await new Promise(resolve => setTimeout(resolve, 3000));
+const mainKeyboard = {
+  inline_keyboard: [
+    [{text:"💰 Баланс",callback_data:"menu:balance"},{text:"🎮 Играть",callback_data:"menu:games"}],
+    [{text:"👤 Профиль",callback_data:"menu:profile"}],
+    [{text:"💣 Мины",callback_data:"game:mines"},{text:"⚡ Апгрейд",callback_data:"game:upgrade"}]
+  ]
+};
+async function botPlayer(user) {
+  const id=String(user.id), username=user.username || user.first_name || "Player";
+  await pool.query("INSERT INTO players(platform_user_id,username) VALUES($1,$2) ON CONFLICT(platform_user_id) DO UPDATE SET username=EXCLUDED.username",[id,username]);
+  const {rows}=await pool.query("SELECT platform_user_id,username,balance FROM players WHERE platform_user_id=$1",[id]);
+  return rows[0];
+}
+async function botSend(chatId,text,reply_markup=mainKeyboard) {
+  return telegramCall("sendMessage",{chat_id:chatId,text,reply_markup});
+}
+async function botEdit(chatId,messageId,text,reply_markup) {
+  return telegramCall("editMessageText",{chat_id:chatId,message_id:messageId,text,reply_markup});
+}
+async function showMines(chatId,messageId,roundId,opened=[],mineCell=null,canCashout=false) {
+  const rows=[];
+  for(let y=0;y<5;y++){
+    const row=[];
+    for(let x=0;x<5;x++){
+      const i=y*5+x, isOpen=opened.includes(i);
+      row.push({text:isOpen?(mineCell===i?"💣":"💎"):"▫️",callback_data:isOpen?"noop":\`mine:\${roundId}:\${i}\`});
     }
+    rows.push(row);
+  }
+  if(canCashout) rows.push([{text:"💰 Забрать выигрыш",callback_data:\`cash:\${roundId}\`}]);
+  rows.push([{text:"↩️ В меню",callback_data:"menu:main"}]);
+  await botEdit(chatId,messageId,"💣 МИНЫ\\nВыбирай безопасные клетки. Ставка списана с виртуального баланса.",{inline_keyboard:rows});
+}
+async function handleBotCallback(q) {
+  const data=q.data||"", chatId=q.message?.chat?.id, messageId=q.message?.message_id;
+  if(!chatId) return;
+  await telegramCall("answerCallbackQuery",{callback_query_id:q.id});
+  const player=await botPlayer(q.from);
+  if(data==="noop") return;
+  if(data==="menu:main") return botEdit(chatId,messageId,"🎰 KorGram Casino\\nВыбирай действие:",mainKeyboard);
+  if(data==="menu:balance") return botEdit(chatId,messageId,\`💰 Твой баланс: \${Number(player.balance).toLocaleString("ru-RU")} 🪙\\nТолько виртуальные монеты.\`,mainKeyboard);
+  if(data==="menu:profile") return botEdit(chatId,messageId,\`👤 Профиль\\nИгрок: \${player.username}\\nID: \${player.platform_user_id}\\nБаланс: \${Number(player.balance).toLocaleString("ru-RU")} 🪙\`,mainKeyboard);
+  if(data==="menu:games") return botEdit(chatId,messageId,"🎮 Выбери игру:",{inline_keyboard:[[{text:"💣 Мины",callback_data:"game:mines"},{text:"⚡ Апгрейд",callback_data:"game:upgrade"}],[{text:"↩️ Назад",callback_data:"menu:main"}]]});
+  if(data==="game:mines") return botEdit(chatId,messageId,"💣 МИНЫ\\nВыбери ставку (виртуальные монеты):",{inline_keyboard:[[100,250,500,1000].map(n=>({text:\`\${n} 🪙\`,callback_data:\`mines:start:\${n}:3\`})) ,[{text:"↩️ Назад",callback_data:"menu:games"}]]});
+  if(data.startsWith("mines:start:")){
+    const [, , stakeText,mineText]=data.split(":"), stake=Number(stakeText), mineCount=Number(mineText), client=await pool.connect();
+    try{
+      await client.query("BEGIN");
+      const p=await client.query("SELECT balance FROM players WHERE platform_user_id=$1 FOR UPDATE",[player.platform_user_id]);
+      const active=await client.query("SELECT id FROM mines_rounds WHERE platform_user_id=$1 AND status='active'",[player.platform_user_id]);
+      if(Number(p.rows[0].balance)<stake) throw new Error("Недостаточно монет.");
+      if(active.rowCount) throw new Error("Сначала заверши предыдущий раунд.");
+      const cells=Array.from({length:25},(_,i)=>i);
+      for(let i=24;i>0;i--){const j=crypto.randomInt(i+1);[cells[i],cells[j]]=[cells[j],cells[i]];}
+      const id=crypto.randomUUID();
+      await client.query("UPDATE players SET balance=balance-$1 WHERE platform_user_id=$2",[stake,player.platform_user_id]);
+      await client.query("INSERT INTO mines_rounds(id,platform_user_id,stake,mine_count,mines,status) VALUES($1,$2,$3,$4,$5,'active')",[id,player.platform_user_id,stake,mineCount,JSON.stringify(cells.slice(0,mineCount))]);
+      await client.query("COMMIT");
+      return showMines(chatId,messageId,id,[],null,false);
+    }catch(e){await client.query("ROLLBACK").catch(()=>{});return botEdit(chatId,messageId,"⚠️ "+e.message,mainKeyboard);}
+    finally{client.release();}
+  }
+  if(data.startsWith("mine:")){
+    const [,roundId,cellText]=data.split(":"),cell=Number(cellText),client=await pool.connect();
+    try{
+      await client.query("BEGIN");
+      const found=await client.query("SELECT * FROM mines_rounds WHERE id=$1 AND platform_user_id=$2 FOR UPDATE",[roundId,player.platform_user_id]);
+      if(!found.rowCount||found.rows[0].status!=="active") throw new Error("Раунд уже завершён.");
+      const r=found.rows[0],opened=r.opened;
+      if(opened.includes(cell)) throw new Error("Клетка уже открыта.");
+      if(r.mines.includes(cell)){
+        await client.query("UPDATE mines_rounds SET status='lost',finished_at=NOW() WHERE id=$1",[roundId]);
+        await client.query("COMMIT");
+        return botEdit(chatId,messageId,"💥 Попалась мина! Раунд завершён. Баланс можно проверить в меню.",mainKeyboard);
+      }
+      const next=[...opened,cell],factor=multiplier(r.mine_count,next.length);
+      await client.query("UPDATE mines_rounds SET opened=$1 WHERE id=$2",[JSON.stringify(next),roundId]);
+      await client.query("COMMIT");
+      return showMines(chatId,messageId,roundId,next,null,true);
+    }catch(e){await client.query("ROLLBACK").catch(()=>{});return botEdit(chatId,messageId,"⚠️ "+e.message,mainKeyboard);}
+    finally{client.release();}
+  }
+  if(data.startsWith("cash:")){
+    const roundId=data.slice(5),client=await pool.connect();
+    try{
+      await client.query("BEGIN");
+      const found=await client.query("SELECT * FROM mines_rounds WHERE id=$1 AND platform_user_id=$2 FOR UPDATE",[roundId,player.platform_user_id]);
+      if(!found.rowCount||found.rows[0].status!=="active"||!found.rows[0].opened.length) throw new Error("Нельзя забрать выигрыш.");
+      const r=found.rows[0],payout=Math.floor(Number(r.stake)*multiplier(r.mine_count,r.opened.length));
+      await client.query("UPDATE mines_rounds SET status='cashed_out',payout=$1,finished_at=NOW() WHERE id=$2",[payout,roundId]);
+      const updated=await client.query("UPDATE players SET balance=balance+$1 WHERE platform_user_id=$2 RETURNING balance",[payout,player.platform_user_id]);
+      await client.query("COMMIT");
+      return botEdit(chatId,messageId,\`🎉 Забрано \${payout} 🪙\\nБаланс: \${Number(updated.rows[0].balance).toLocaleString("ru-RU")} 🪙\`,mainKeyboard);
+    }catch(e){await client.query("ROLLBACK").catch(()=>{});return botEdit(chatId,messageId,"⚠️ "+e.message,mainKeyboard);}
+    finally{client.release();}
+  }
+  if(data==="game:upgrade") return botEdit(chatId,messageId,"⚡ АПГРЕЙД\\nВыбери ставку и множитель:",{inline_keyboard:[[100,250,500].map(n=>({text:\`\${n} 🪙\`,callback_data:\`upgrade:stake:\${n}\`})) ,[{text:"↩️ Назад",callback_data:"menu:games"}]]});
+  if(data.startsWith("upgrade:stake:")){
+    const stake=Number(data.split(":")[2]);
+    return botEdit(chatId,messageId,\`⚡ Апгрейд: ставка \${stake} 🪙\\nВыбери множитель:\`,{inline_keyboard:[[1.2,1.5,2,3,5,10].map(n=>({text:\`×\${n}\`,callback_data:\`upgrade:try:\${stake}:\${n}\`})) ,[{text:"↩️ Назад",callback_data:"game:upgrade"}]]});
+  }
+  if(data.startsWith("upgrade:try:")){
+    const [, ,stakeText,targetText]=data.split(":"),stake=Number(stakeText),target=Number(targetText),client=await pool.connect();
+    try{
+      await client.query("BEGIN");
+      const p=await client.query("SELECT balance FROM players WHERE platform_user_id=$1 FOR UPDATE",[player.platform_user_id]);
+      if(Number(p.rows[0].balance)<stake) throw new Error("Недостаточно монет.");
+      const chance=Math.min(.95,.97/target),success=crypto.randomInt(0,1000000)<Math.floor(chance*1000000),payout=success?Math.floor(stake*target):0;
+      await client.query("UPDATE players SET balance=balance-$1+$2 WHERE platform_user_id=$3",[stake,payout,player.platform_user_id]);
+      await client.query("INSERT INTO upgrade_attempts(id,platform_user_id,stake,target_multiplier,win_chance,success,payout) VALUES($1,$2,$3,$4,$5,$6,$7)",[crypto.randomUUID(),player.platform_user_id,stake,target,chance,success,payout]);
+      const updated=await client.query("SELECT balance FROM players WHERE platform_user_id=$1",[player.platform_user_id]);
+      await client.query("COMMIT");
+      return botEdit(chatId,messageId,\`\${success?"🎉 Успех!":"🙁 Не повезло."}\\n\${success?"Выигрыш: "+payout:"Ставка потеряна: "+stake} 🪙\\nБаланс: \${Number(updated.rows[0].balance).toLocaleString("ru-RU")} 🪙\`,mainKeyboard);
+    }catch(e){await client.query("ROLLBACK").catch(()=>{});return botEdit(chatId,messageId,"⚠️ "+e.message,mainKeyboard);}
+    finally{client.release();}
+  }
+  return botEdit(chatId,messageId,"Используй меню KorGram Casino.",mainKeyboard);
+}
+async function startTelegramBot() {
+  if (!process.env.BOT_TOKEN) { console.error("BOT_TOKEN is missing"); return; }
+  try {
+    await telegramCall("deleteWebhook",{drop_pending_updates:false});
+    console.log("Telegram Bot API polling started (chat-only mode)");
+  } catch(e) { console.error("Telegram bot setup failed:",e.message); return; }
+  let offset=0;
+  while(true){
+    try{
+      const updates=await telegramCall("getUpdates",{offset,timeout:25,allowed_updates:["message","callback_query"]});
+      for(const u of updates){
+        offset=u.update_id+1;
+        if(u.callback_query){try{await handleBotCallback(u.callback_query);}catch(e){console.error("Callback error:",e.message);}continue;}
+        const m=u.message;if(!m?.chat?.id)continue;
+        if(m.text==="/start"||m.text==="/help") await botSend(m.chat.id,"🎰 Добро пожаловать в KorGram Casino!\\nИграй за виртуальные монеты. Реальные деньги не принимаются и не выводятся.");
+        else await botSend(m.chat.id,"Нажми кнопку в меню, чтобы выбрать действие.");
+      }
+    }catch(e){console.error("Telegram polling error:",e.message);await new Promise(r=>setTimeout(r,3000));}
   }
 }
 
@@ -311,6 +397,7 @@ app.use((err,_req,res,_next) => {
   res.status(500).json({error:"Внутренняя ошибка сервера."});
 });
 
+app.get("/",(_req,res)=>res.status(200).send("KorGram Casino Telegram bot is running."));
 const port = Number(process.env.PORT || 3000);
 initDb().then(() => app.listen(port,"0.0.0.0",()=>{ console.log(`KorGram Casino listening on ${port}`); startTelegramBot(); }))
   .catch(error=>{console.error("Database initialization failed",error);process.exit(1);});
