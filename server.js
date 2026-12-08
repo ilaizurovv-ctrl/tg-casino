@@ -54,7 +54,7 @@ function verifyInitData(initData, botToken) {
   const hash = params.get("hash");
   if (!hash) return null;
   params.delete("hash");
-  const dataCheckString = [...params.entries()].sort(([a],[b]) => a.localeCompare(b)).map(([k,v]) => `${k}=${v}`).join("\\n");
+  const dataCheckString = [...params.entries()].sort(([a],[b]) => a.localeCompare(b)).map(([k,v]) => `${k}=${v}`).join("\n");
   const secret = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
   const expected = crypto.createHmac("sha256", secret).update(dataCheckString).digest("hex");
   const a = Buffer.from(hash, "hex"), b = Buffer.from(expected, "hex");
