@@ -93,7 +93,7 @@ app.post("/api/mines/start", getPlayer, async (req,res,next) => {
     if (pool) {
       await pool.query("UPDATE players SET balance=balance-$1 WHERE platform_user_id=$2", [stake, req.player.platform_user_id]);
     }
-    res.json({ roundId:crypto.randomUUID(), boardSize:25, balance:Number(req.player.balance)-stake, state:{ opened:[], mineCount, stake }, _serverRound:round });
+    res.json({ roundId:crypto.randomUUID(), boardSize:25, balance:Number(req.player.balance)-stake, state:{ opened:[], mineCount, stake } });
   } catch(error) { next(error); }
 });
 
