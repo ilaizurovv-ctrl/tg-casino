@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <meta name="theme-color" content="#111019"><title>KorGram Casino</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar"><div class="brand"><span class="brand-mark">K</span><span>KorGram <b>Casino</b></span></div><button class="avatar" id="profileBtn">👤</button></header>
+    <main>
+      <section class="balance-card"><div><span class="eyebrow">ВАШ БАЛАНС</span><div class="balance"><span id="balance">10 000</span><small>🪙</small></div><span class="muted" id="playerName">Добро пожаловать</span></div><div class="coin-art">🪙</div></section>
+      <section class="section-head"><div><span class="eyebrow">ИГРОВОЙ ЗАЛ</span><h1>Выбирай игру</h1></div><span class="live-pill"><i></i> DEMO</span></section>
+      <section class="games-grid">
+        <button class="game-card mines featured" data-game="mines"><span class="game-icon">💣</span><strong>Мины</strong><small>Найди безопасные клетки</small><span class="play-link">Играть <b>→</b></span></button>
+        <button class="game-card" data-game="cases"><span class="game-icon">🎁</span><strong>Кейсы</strong><small>Открывай коллекции</small></button>
+        <button class="game-card" data-game="upgrade"><span class="game-icon">⚡</span><strong>Апгрейд</strong><small>Улучши предмет</small></button>
+        <button class="game-card" data-game="plinko"><span class="game-icon">🔮</span><strong>Плинко</strong><small>Поймай множитель</small></button>
+        <button class="game-card" data-game="blackjack"><span class="game-icon">🃏</span><strong>Блэкджек</strong><small>Набери 21</small></button>
+        <button class="game-card" data-game="dice"><span class="game-icon">🎲</span><strong>Dice</strong><small>Проверь удачу</small></button>
+      </section>
+      <section class="section-head lower"><div><span class="eyebrow">ТВОЙ ПРОГРЕСС</span><h2>Профиль игрока</h2></div></section>
+      <section class="profile-strip"><span class="profile-icon">👑</span><div><strong id="profileName">Игрок KorGram</strong><small>Уровень 1 · Новичок</small></div><span class="profile-arrow">›</span></section>
+      <p class="disclaimer">Демо-режим: только виртуальные монеты. Пополнение и вывод средств отключены.</p>
+    </main>
+    <nav class="bottom-nav"><button class="active"><span>⌂</span>Главная</button><button data-game="cases"><span>🎁</span>Кейсы</button><button data-game="mines"><span>💣</span>Игры</button><button id="navProfile"><span>♙</span>Профиль</button></nav>
+  </div>
+  <div class="modal-backdrop" id="modal"><section class="modal"><button class="close" id="closeModal">×</button><div class="modal-icon" id="modalIcon">💣</div><span class="eyebrow">KORGRAM ORIGINAL</span><h2 id="modalTitle">Мины</h2><p id="modalDescription">Демо-режим игры. Ставки и выигрыши — только виртуальные очки.</p><div class="field"><label for="stake">Ставка, виртуальные монеты</label><input id="stake" type="number" min="1" max="1000" value="100"></div><div class="field"><label for="mineCount">Количество мин</label><select id="mineCount"><option value="1">1 мина</option><option value="2">2 мины</option><option value="3">3 мины</option><option value="4">4 мины</option><option value="5">5 мин</option></select></div><button class="primary" id="startGame">Начать демо-раунд</button><div class="notice" id="gameNotice">Выбери параметры и начни игру.</div></section></div>
+  <script src="/app.js"></script>
+</body></html>
