@@ -35,6 +35,16 @@ async function initDb() {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS one_active_mines_round_per_player
       ON mines_rounds(platform_user_id) WHERE status = 'active';
+    CREATE TABLE IF NOT EXISTS upgrade_attempts (
+      id UUID PRIMARY KEY,
+      platform_user_id TEXT NOT NULL REFERENCES players(platform_user_id),
+      stake BIGINT NOT NULL CHECK (stake > 0),
+      target_multiplier NUMERIC(5,2) NOT NULL,
+      win_chance NUMERIC(7,4) NOT NULL,
+      success BOOLEAN NOT NULL,
+      payout BIGINT NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
 }
 
@@ -185,6 +195,51 @@ app.post("/api/mines/cashout", getPlayer, async (req,res,next) => {
     await client.query("ROLLBACK").catch(()=>{});
     next(error);
   } finally { client.release(); }
+});
+
+
+app.post("/api/upgrade/try", getPlayer, async (req,res,next) => {
+  const stake = Number(req.body.stake);
+  const target = Number(req.body.targetMultiplier);
+  if (!Number.isSafeInteger(stake) || stake < 1 || stake > 1000 ||
+      !Number.isFinite(target) || target < 1.2 || target > 10 || Math.round(target*100)!==target*100) {
+    return res.status(400).json({error:"Ставка: 1–1000 монет. Множитель: от 1.20 до 10.00."});
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const player = await client.query("SELECT balance FROM players WHERE platform_user_id=$1 FOR UPDATE",[req.player.platform_user_id]);
+    if (!player.rowCount || Number(player.rows[0].balance) < stake) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({error:"Недостаточно виртуальных монет."});
+    }
+    const chance = Math.min(0.95,0.97/target);
+    const success = crypto.randomInt(0,1000000) < Math.floor(chance*1000000);
+    const payout = success ? Math.floor(stake*target) : 0;
+    await client.query("UPDATE players SET balance=balance-$1+$2 WHERE platform_user_id=$3",
+      [stake,payout,req.player.platform_user_id]);
+    const id=crypto.randomUUID();
+    await client.query(
+      "INSERT INTO upgrade_attempts(id,platform_user_id,stake,target_multiplier,win_chance,success,payout) VALUES($1,$2,$3,$4,$5,$6,$7)",
+      [id,req.player.platform_user_id,stake,target,chance,success,payout]
+    );
+    const updated=await client.query("SELECT balance FROM players WHERE platform_user_id=$1",[req.player.platform_user_id]);
+    await client.query("COMMIT");
+    res.json({attemptId:id,success,stake,targetMultiplier:target,winChance:Number((chance*100).toFixed(2)),payout,balance:Number(updated.rows[0].balance)});
+  } catch(error) {
+    await client.query("ROLLBACK").catch(()=>{});
+    next(error);
+  } finally { client.release(); }
+});
+
+app.get("/api/upgrade/history", getPlayer, async (req,res,next) => {
+  try {
+    const {rows}=await pool.query(
+      "SELECT stake,target_multiplier,win_chance,success,payout,created_at FROM upgrade_attempts WHERE platform_user_id=$1 ORDER BY created_at DESC LIMIT 10",
+      [req.player.platform_user_id]
+    );
+    res.json({attempts:rows.map(r=>({...r,targetMultiplier:Number(r.target_multiplier),winChance:Number(r.win_chance)*100,payout:Number(r.payout),stake:Number(r.stake)}))});
+  } catch(error) { next(error); }
 });
 
 app.use((err,_req,res,_next) => {
