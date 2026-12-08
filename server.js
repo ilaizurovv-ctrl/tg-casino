@@ -21,15 +21,20 @@ async function initDb() {
       balance BIGINT NOT NULL DEFAULT 10000,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
-    CREATE TABLE IF NOT EXISTS game_rounds (
-      id BIGSERIAL PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS mines_rounds (
+      id UUID PRIMARY KEY,
       platform_user_id TEXT NOT NULL REFERENCES players(platform_user_id),
-      game TEXT NOT NULL,
-      stake BIGINT NOT NULL,
-      payout BIGINT NOT NULL,
-      result JSONB NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      stake BIGINT NOT NULL CHECK (stake > 0),
+      mine_count INTEGER NOT NULL CHECK (mine_count BETWEEN 1 AND 5),
+      mines JSONB NOT NULL,
+      opened JSONB NOT NULL DEFAULT '[]'::jsonb,
+      status TEXT NOT NULL CHECK (status IN ('active','lost','cashed_out')),
+      payout BIGINT NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      finished_at TIMESTAMPTZ
     );
+    CREATE UNIQUE INDEX IF NOT EXISTS one_active_mines_round_per_player
+      ON mines_rounds(platform_user_id) WHERE status = 'active';
   `);
 }
 
@@ -39,7 +44,7 @@ function verifyInitData(initData, botToken) {
   const hash = params.get("hash");
   if (!hash) return null;
   params.delete("hash");
-  const dataCheckString = [...params.entries()].sort(([a],[b]) => a.localeCompare(b)).map(([k,v]) => `${k}=${v}`).join("\n");
+  const dataCheckString = [...params.entries()].sort(([a],[b]) => a.localeCompare(b)).map(([k,v]) => `${k}=${v}`).join("\\n");
   const secret = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
   const expected = crypto.createHmac("sha256", secret).update(dataCheckString).digest("hex");
   const a = Buffer.from(hash, "hex"), b = Buffer.from(expected, "hex");
@@ -48,80 +53,145 @@ function verifyInitData(initData, botToken) {
     const user = JSON.parse(params.get("user") || "null");
     if (!user || user.id == null) return null;
     const authDate = Number(params.get("auth_date") || 0);
-    if (!authDate || Date.now()/1000 - authDate > 86400) return null;
+    if (!authDate || Date.now()/1000 - authDate > 86400 || authDate > Date.now()/1000 + 60) return null;
     return { id: String(user.id), username: user.username || user.first_name || "Player" };
   } catch { return null; }
 }
 
 async function getPlayer(req, res, next) {
   try {
-    const initData = req.get("x-korgram-init-data") || "";
-    const identity = verifyInitData(initData, process.env.BOT_TOKEN);
-    if (identity) {
-      if (pool) {
-        await pool.query("INSERT INTO players(platform_user_id, username) VALUES($1,$2) ON CONFLICT(platform_user_id) DO UPDATE SET username=EXCLUDED.username", [identity.id, identity.username]);
-        const { rows } = await pool.query("SELECT platform_user_id, username, balance FROM players WHERE platform_user_id=$1", [identity.id]);
-        req.player = rows[0];
-      } else {
-        req.player = { platform_user_id: identity.id, username: identity.username, balance: 10000 };
+    const identity = verifyInitData(req.get("x-korgram-init-data") || "", process.env.BOT_TOKEN);
+    if (!identity) {
+      if (process.env.NODE_ENV !== "production" && process.env.DEMO_MODE === "true") {
+        req.player = { platform_user_id: "demo-user", username: "Demo Player", balance: 10000 };
+        return next();
       }
-      return next();
+      return res.status(401).json({ error: "Открой приложение через KorGram Mini App." });
     }
-    if (process.env.NODE_ENV !== "production" && process.env.DEMO_MODE === "true") {
-      req.player = { platform_user_id: "demo-user", username: "Demo Player", balance: 10000 };
-      return next();
-    }
-    return res.status(401).json({ error: "Valid KorGram Mini App initData is required." });
+    if (!pool) return res.status(503).json({ error: "База данных пока не подключена." });
+    await pool.query(
+      "INSERT INTO players(platform_user_id, username) VALUES($1,$2) ON CONFLICT(platform_user_id) DO UPDATE SET username=EXCLUDED.username",
+      [identity.id, identity.username]
+    );
+    const { rows } = await pool.query("SELECT platform_user_id, username, balance FROM players WHERE platform_user_id=$1", [identity.id]);
+    req.player = rows[0];
+    return next();
   } catch (error) { next(error); }
+}
+
+function multiplier(mineCount, safePicks) {
+  let value = 1;
+  for (let i=0;i<safePicks;i++) value *= (25-i)/(25-mineCount-i);
+  return Math.floor(value * 0.97 * 100) / 100;
 }
 
 app.get("/api/health", (_req,res) => res.json({ ok:true, database:!!pool }));
 app.get("/api/me", getPlayer, (req,res) => res.json({ username:req.player.username, balance:Number(req.player.balance), currency:"🪙" }));
 
-// Mines is a virtual-points-only demo. One round at a time; payout is calculated server-side.
 app.post("/api/mines/start", getPlayer, async (req,res,next) => {
+  const client = await pool.connect();
   try {
     const stake = Number(req.body.stake);
     const mineCount = Number(req.body.mineCount);
     if (!Number.isSafeInteger(stake) || stake < 1 || stake > 1000 || !Number.isInteger(mineCount) || mineCount < 1 || mineCount > 5)
-      return res.status(400).json({ error:"Choose a stake of 1–1000 coins and 1–5 mines." });
-    if (Number(req.player.balance) < stake) return res.status(400).json({ error:"Not enough virtual coins." });
-    const grid = Array.from({length:25}, (_,i)=>i);
-    for (let i=grid.length-1;i>0;i--) { const j=crypto.randomInt(i+1); [grid[i],grid[j]]=[grid[j],grid[i]]; }
-    const mines = grid.slice(0,mineCount);
-    const round = { mines, opened:[], stake, mineCount, ended:false };
-    if (pool) {
-      await pool.query("UPDATE players SET balance=balance-$1 WHERE platform_user_id=$2", [stake, req.player.platform_user_id]);
+      return res.status(400).json({ error:"Ставка: 1–1000 монет, количество мин: 1–5." });
+    await client.query("BEGIN");
+    const player = await client.query("SELECT balance FROM players WHERE platform_user_id=$1 FOR UPDATE", [req.player.platform_user_id]);
+    if (Number(player.rows[0].balance) < stake) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error:"Недостаточно виртуальных монет." });
     }
-    res.json({ roundId:crypto.randomUUID(), boardSize:25, balance:Number(req.player.balance)-stake, state:{ opened:[], mineCount, stake } });
-  } catch(error) { next(error); }
+    const active = await client.query("SELECT id FROM mines_rounds WHERE platform_user_id=$1 AND status='active'", [req.player.platform_user_id]);
+    if (active.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error:"Сначала заверши текущий раунд." });
+    }
+    const cells = Array.from({length:25},(_,i)=>i);
+    for(let i=cells.length-1;i>0;i--){const j=crypto.randomInt(i+1);[cells[i],cells[j]]=[cells[j],cells[i]];}
+    const roundId = crypto.randomUUID();
+    await client.query("UPDATE players SET balance=balance-$1 WHERE platform_user_id=$2",[stake,req.player.platform_user_id]);
+    await client.query(
+      "INSERT INTO mines_rounds(id,platform_user_id,stake,mine_count,mines,status) VALUES($1,$2,$3,$4,$5,'active')",
+      [roundId,req.player.platform_user_id,stake,mineCount,JSON.stringify(cells.slice(0,mineCount))]
+    );
+    const updated = await client.query("SELECT balance FROM players WHERE platform_user_id=$1",[req.player.platform_user_id]);
+    await client.query("COMMIT");
+    res.json({roundId,balance:Number(updated.rows[0].balance),state:{opened:[],mineCount,stake,multiplier:1}});
+  } catch(error) {
+    await client.query("ROLLBACK").catch(()=>{});
+    if (error.code === "23505") return res.status(409).json({error:"У тебя уже есть активный раунд."});
+    next(error);
+  } finally { client.release(); }
 });
 
-// Prototype endpoint: each click is a new round to keep the first release stateless.
-// Cashout and persistent round state are intentionally reserved for the next milestone.
-app.post("/api/mines/practice-result", getPlayer, async (req,res,next) => {
+app.post("/api/mines/reveal", getPlayer, async (req,res,next) => {
+  const client = await pool.connect();
   try {
-    const safe = req.body.safe === true;
-    const stake = Number(req.body.stake);
-    if (!Number.isSafeInteger(stake) || stake < 1 || stake > 1000) return res.status(400).json({error:"Invalid virtual stake."});
-    const payout = safe ? Math.floor(stake * 1.15) : 0;
-    if (pool) {
-      await pool.query("BEGIN");
-      try {
-        await pool.query("UPDATE players SET balance=balance+$1 WHERE platform_user_id=$2", [payout, req.player.platform_user_id]);
-        await pool.query("INSERT INTO game_rounds(platform_user_id,game,stake,payout,result) VALUES($1,'mines-practice',$2,$3,$4)", [req.player.platform_user_id,stake,payout,JSON.stringify({safe})]);
-        await pool.query("COMMIT");
-      } catch(e) { await pool.query("ROLLBACK"); throw e; }
+    const { roundId } = req.body;
+    const cell = Number(req.body.cell);
+    if (typeof roundId !== "string" || !Number.isInteger(cell) || cell < 0 || cell > 24)
+      return res.status(400).json({error:"Некорректная клетка."});
+    await client.query("BEGIN");
+    const found = await client.query(
+      "SELECT * FROM mines_rounds WHERE id=$1 AND platform_user_id=$2 FOR UPDATE",
+      [roundId,req.player.platform_user_id]
+    );
+    if (!found.rowCount || found.rows[0].status !== "active") {
+      await client.query("ROLLBACK");
+      return res.status(404).json({error:"Активный раунд не найден."});
     }
-    res.json({payout, balance:Number(req.player.balance)+payout});
-  } catch(error) { next(error); }
+    const round = found.rows[0], opened = round.opened;
+    if (opened.includes(cell)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({error:"Эта клетка уже открыта."});
+    }
+    if (round.mines.includes(cell)) {
+      await client.query("UPDATE mines_rounds SET status='lost',finished_at=NOW() WHERE id=$1",[roundId]);
+      await client.query("COMMIT");
+      return res.json({hitMine:true,opened:[...opened,cell],status:"lost",payout:0,balance:Number(req.player.balance)});
+    }
+    const nextOpened = [...opened,cell];
+    const factor = multiplier(round.mine_count,nextOpened.length);
+    await client.query("UPDATE mines_rounds SET opened=$1 WHERE id=$2",[JSON.stringify(nextOpened),roundId]);
+    await client.query("COMMIT");
+    res.json({hitMine:false,opened:nextOpened,status:"active",multiplier:factor,potentialPayout:Math.floor(Number(round.stake)*factor)});
+  } catch(error) {
+    await client.query("ROLLBACK").catch(()=>{});
+    next(error);
+  } finally { client.release(); }
+});
+
+app.post("/api/mines/cashout", getPlayer, async (req,res,next) => {
+  const client = await pool.connect();
+  try {
+    const {roundId} = req.body;
+    if (typeof roundId !== "string") return res.status(400).json({error:"Некорректный раунд."});
+    await client.query("BEGIN");
+    const found = await client.query(
+      "SELECT * FROM mines_rounds WHERE id=$1 AND platform_user_id=$2 FOR UPDATE",
+      [roundId,req.player.platform_user_id]
+    );
+    if (!found.rowCount || found.rows[0].status !== "active" || !found.rows[0].opened.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({error:"Нельзя забрать выигрыш в этом раунде."});
+    }
+    const round = found.rows[0];
+    const payout = Math.floor(Number(round.stake)*multiplier(round.mine_count,round.opened.length));
+    await client.query("UPDATE mines_rounds SET status='cashed_out',payout=$1,finished_at=NOW() WHERE id=$2",[payout,roundId]);
+    const updated = await client.query("UPDATE players SET balance=balance+$1 WHERE platform_user_id=$2 RETURNING balance",[payout,req.player.platform_user_id]);
+    await client.query("COMMIT");
+    res.json({payout,balance:Number(updated.rows[0].balance),status:"cashed_out"});
+  } catch(error) {
+    await client.query("ROLLBACK").catch(()=>{});
+    next(error);
+  } finally { client.release(); }
 });
 
 app.use((err,_req,res,_next) => {
   console.error(err);
-  res.status(500).json({error:"Internal server error"});
+  res.status(500).json({error:"Внутренняя ошибка сервера."});
 });
 
 const port = Number(process.env.PORT || 3000);
-initDb().then(() => app.listen(port, "0.0.0.0", () => console.log(`KorGram Casino listening on ${port}`)))
-  .catch(error => { console.error("Database initialization failed", error); process.exit(1); });
+initDb().then(() => app.listen(port,"0.0.0.0",()=>console.log(`KorGram Casino listening on ${port}`)))
+  .catch(error=>{console.error("Database initialization failed",error);process.exit(1);});
