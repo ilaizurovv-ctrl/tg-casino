@@ -6,7 +6,7 @@ let balance = 10000, activeGame = "mines", activeRound = null, currentStake = 0;
 const gameInfo = {
  mines:["💣","Мины","Открывай клетки и избегай мин."],
  cases:["🎁","Кейсы","Каталог кейсов будет подключён следующим этапом."],
- upgrade:["⚡","Апгрейд","Механика улучшения будет подключена следующим этапом."],
+ upgrade:["⚡","Апгрейд","Рискни виртуальными монетами: выбери множитель и попробуй улучшить ставку."],
  plinko:["🔮","Плинко","Демо-механика будет подключена следующим этапом."],
  blackjack:["🃏","Блэкджек","Карточная игра будет подключена следующим этапом."],
  dice:["🎲","Dice","Игра в кости будет подключена следующим этапом."]
@@ -31,8 +31,13 @@ function openGame(game){
  activeGame=game;const info=gameInfo[game]||gameInfo.mines;
  $("modalIcon").textContent=info[0];$("modalTitle").textContent=info[1];$("modalDescription").textContent=info[2];
  $("mineCount").parentElement.style.display=game==="mines"?"block":"none";
+ $("upgradeTargetField").hidden=game!=="upgrade";$("upgradeHistory").hidden=game!=="upgrade";
+ $("stake").disabled=false;$("mineCount").disabled=false;$("startGame").hidden=false;
+ $("startGame").disabled=!(game==="mines"||game==="upgrade");
+ $("startGame").textContent=game==="upgrade"?"Попробовать апгрейд":"Начать раунд";
+ $("upgradeChance").textContent="Шанс успеха: "+(97/Number($("upgradeTarget").value)).toFixed(2)+"%";
  $("stake").value=100;$("gameNotice").textContent=game==="mines"?"Только виртуальные монеты.":"Этот раздел появится в следующем обновлении.";
- $("startGame").disabled=game!=="mines";$("startGame").textContent=game==="mines"?"Начать раунд":"Скоро";
+ if(game==="upgrade")loadUpgradeHistory();
  resetBoard();$("modal").classList.add("open");if(tg)tg.BackButton.show();
 }
 document.querySelectorAll("[data-game]").forEach(el=>el.addEventListener("click",()=>openGame(el.dataset.game)));
@@ -40,7 +45,25 @@ $("closeModal").addEventListener("click",()=>{$("modal").classList.remove("open"
 if(tg)tg.BackButton.onClick(()=>{$("modal").classList.remove("open");tg.BackButton.hide();});
 $("profileBtn").addEventListener("click",()=>{openGame("mines");$("gameNotice").textContent="Профиль: "+$("profileName").textContent+" · "+balance.toLocaleString("ru-RU")+" виртуальных монет";});
 $("navProfile").addEventListener("click",()=>$("profileName").scrollIntoView({behavior:"smooth",block:"center"}));
+$("upgradeTarget").addEventListener("change",()=>{$("upgradeChance").textContent="Шанс успеха: "+(97/Number($("upgradeTarget").value)).toFixed(2)+"%";});
+async function loadUpgradeHistory(){
+ try{const d=await api("/api/upgrade/history");$("upgradeHistory").innerHTML="<b>Последние попытки</b>"+(d.attempts.length?d.attempts.map(x=>'<div class="history-row"><span>Ставка '+x.stake+' · ×'+x.targetMultiplier.toFixed(2)+'</span><strong class="'+(x.success?"won":"lost")+'">'+(x.success?"+"+x.payout:"−"+x.stake)+'</strong></div>').join(""):'<p class="muted">Попыток пока нет.</p>');}
+ catch(e){$("upgradeHistory").textContent=e.message;}
+}
+async function tryUpgrade(){
+ const stake=Number($("stake").value),targetMultiplier=Number($("upgradeTarget").value);
+ if(!Number.isInteger(stake)||stake<1||stake>1000){$("gameNotice").textContent="Ставка должна быть от 1 до 1000.";return;}
+ if(stake>balance){$("gameNotice").textContent="Недостаточно виртуальных монет.";return;}
+ $("startGame").disabled=true;
+ try{
+  const d=await api("/api/upgrade/try",{stake,targetMultiplier});showBalance(d.balance);
+  $("gameNotice").textContent=d.success?"🎉 Успех! Выигрыш: "+d.payout+" монет.":"Неудача. Ставка "+d.stake+" монет потеряна.";
+  await loadUpgradeHistory();
+ }catch(e){$("gameNotice").textContent=e.message;}
+ finally{$("startGame").disabled=false;}
+}
 $("startGame").addEventListener("click",async()=>{
+ if(activeGame==="upgrade"){await tryUpgrade();return;}
  const stake=Number($("stake").value),mineCount=Number($("mineCount").value);
  if(!Number.isInteger(stake)||stake<1||stake>1000){$("gameNotice").textContent="Ставка должна быть от 1 до 1000.";return;}
  if(stake>balance){$("gameNotice").textContent="Недостаточно виртуальных монет.";return;}
